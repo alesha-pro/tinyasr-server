@@ -39,6 +39,19 @@ pub struct ContextGraph {
 }
 
 impl ContextGraph {
+    /// Approximate heap footprint of the transition tables, nodes and root table in bytes.
+    pub fn approx_bytes(&self) -> usize {
+        let node_bytes = core::mem::size_of::<Node>();
+        let edge_bytes = core::mem::size_of::<(u32, u32)>();
+        self.nodes
+            .iter()
+            .fold(self.nodes.capacity().saturating_mul(node_bytes), |acc, node| {
+                acc.saturating_add(node.edges.capacity().saturating_mul(edge_bytes))
+            })
+            .saturating_add(self.root.capacity().saturating_mul(core::mem::size_of::<u32>()))
+            .saturating_add(core::mem::size_of::<Self>())
+    }
+
     /// Build a context graph from raw prioritized text sources `(text, weight)` using `pieces` and `allowed_ids`.
     /// Returns `None` if no biasable phrases are extracted.
     pub fn from_sources(pieces: &[String], allowed_ids: &[u32], sources: &[(&str, f32)], score: f32) -> Option<Self> {

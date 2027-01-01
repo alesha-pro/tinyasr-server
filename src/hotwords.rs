@@ -4,6 +4,8 @@ use std::sync::Mutex;
 use tinyasr::{Models, SharedContextGraph};
 
 const CAPACITY: usize = 8;
+/// Approximate heap budget for all retained graphs. Entries are additionally bounded by `CAPACITY`.
+const CACHE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 struct Entry {
     lang: String,
@@ -11,6 +13,7 @@ struct Entry {
     phrases: Vec<String>,
     // A nonempty list can still contain no encodable phrases. Cache that result too.
     graph: Option<SharedContextGraph>,
+    graph_bytes: usize,
 }
 
 #[derive(Default)]
@@ -53,21 +56,40 @@ impl HotwordCache {
 
         // Neither graph compilation nor decoding needs the cache lock.
         let graph = build()?;
+        let graph_bytes = graph.as_ref().map_or(0, |g| g.approx_bytes());
+        if graph_bytes > CACHE_BYTE_BUDGET {
+            // One very large vocabulary must not evict everything else or sit outside the budget.
+            return Ok((graph, "miss"));
+        }
         let entry = Entry {
             lang: lang.into(),
             score,
             phrases: phrases.to_vec(),
             graph: graph.clone(),
+            graph_bytes,
         };
         let mut entries = self.0.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(i) = entries.iter().position(matches) {
             entries.remove(i);
-        } else if entries.len() == CAPACITY {
-            entries.remove(0);
         }
-        entries.push(entry);
+        insert_with_budget(&mut entries, entry);
         Ok((graph, "miss"))
     }
+}
+
+fn insert_with_budget(entries: &mut Vec<Entry>, entry: Entry) {
+    if entry.graph_bytes > CACHE_BYTE_BUDGET {
+        return;
+    }
+    while entries.len() >= CAPACITY
+        || entries.iter().map(|e| e.graph_bytes).sum::<usize>().saturating_add(entry.graph_bytes) > CACHE_BYTE_BUDGET
+    {
+        if entries.is_empty() {
+            break;
+        }
+        entries.remove(0);
+    }
+    entries.push(entry);
 }
 
 #[cfg(test)]
@@ -155,5 +177,25 @@ mod tests {
         });
         assert_eq!(cache.0.lock().unwrap().len(), 1);
         assert_eq!(cache.get_or_build("ru", 1.3, &phrases, || unreachable!()).unwrap().1, "hit");
+    }
+
+    fn test_entry(bytes: usize) -> Entry {
+        Entry { lang: "ru".into(), score: 1.3, phrases: Vec::new(), graph: None, graph_bytes: bytes }
+    }
+
+    #[test]
+    fn byte_budget_evicts_and_oversized_entries_are_skipped() {
+        let mut entries = Vec::new();
+        insert_with_budget(&mut entries, test_entry(CACHE_BYTE_BUDGET / 2));
+        insert_with_budget(&mut entries, test_entry(CACHE_BYTE_BUDGET / 2));
+        assert_eq!(entries.len(), 2);
+        // A third equal graph exceeds the byte budget and evicts the oldest entry.
+        insert_with_budget(&mut entries, test_entry(CACHE_BYTE_BUDGET / 2));
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|e| e.phrases.is_empty() && e.graph_bytes == CACHE_BYTE_BUDGET / 2));
+        // A graph larger than the whole budget is never retained.
+        let mut one = Vec::new();
+        insert_with_budget(&mut one, test_entry(CACHE_BYTE_BUDGET + 1));
+        assert!(one.is_empty());
     }
 }

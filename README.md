@@ -196,7 +196,7 @@ Fields of `POST /v1/audio/transcriptions`:
 | `itn` | Optional per-request override: `off` or `ru`. Defaults to `--itn`. |
 | `model` | Accepted and ignored: the server always uses the model it was started with. |
 
-The server keeps the last eight compiled hotword graphs in memory. File and streaming requests reuse a graph when the language, boost and parsed terms match. Keep the same spelling and order across requests. Logs show `hw_cache=hit`, `miss` or `off` without recording the terms.
+The server keeps up to eight compiled hotword graphs in memory within a 64 MiB approximate heap budget. File and streaming requests reuse a graph when the language, boost and parsed terms match. Keep the same spelling and order across requests; a graph larger than the budget is used for its request but not retained. Logs show `hw_cache=hit`, `miss` or `off` without recording the terms.
 
 Query parameters of `/v1/audio/stream`:
 

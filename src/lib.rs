@@ -10,6 +10,7 @@
 //!   GET  /v1/audio/stream           -> RFC 6455 WebSocket full-duplex PCM streaming
 
 pub mod audio;
+pub mod diarization;
 pub mod http;
 pub mod itn;
 pub mod ws;
@@ -57,6 +58,7 @@ pub struct Config {
     pub ffmpeg: PathBuf,
     pub max_body: usize,
     pub final_ellipsis: Ellipsis,
+    pub diarization: diarization::Config,
 }
 
 /// What to do with a "..." the engine puts on the very last word.
@@ -107,6 +109,11 @@ Options (each also reads the environment variable in brackets):
   --log <file>            request log               [TINYASR_LOG]           default logs/server.log
   --ffmpeg <file>         converter for non-WAV     [TINYASR_FFMPEG]        default: ffmpeg found on PATH
   --max-body-mb <n>       largest upload            [TINYASR_MAX_BODY_MB]   default 100
+  --diarization-segmentation <file>  optional speaker segmentation ONNX [TINYASR_DIARIZATION_SEGMENTATION]
+  --diarization-embedding <file>     optional speaker embedding ONNX    [TINYASR_DIARIZATION_EMBEDDING]
+  --diarization-threshold <f>        speaker clustering threshold       [TINYASR_DIARIZATION_THRESHOLD] default 0.5
+  --diarization-threads <n>          ONNX inference threads             [TINYASR_DIARIZATION_THREADS] default 4
+  --diarization-window-shift <f>     sliding window shift ratio (0,1]    [TINYASR_DIARIZATION_WINDOW_SHIFT] default 0.1
   --final-ellipsis <m>    keep | period | strip: a \"...\" the engine puts at the very end of a clip that stops
                           right after the last word      [TINYASR_FINAL_ELLIPSIS]  default keep
   -h, --help              this text
@@ -149,6 +156,16 @@ pub fn parse_config_from(args: &[String], env_lookup: impl Fn(&str) -> Option<St
         return Err(format!("--max-hotwords: must be 0..={MAX_HOTWORDS_LIMIT}, got {max_hotwords}"));
     }
     let itn = ItnMode::parse(&take("itn", "TINYASR_ITN", "off")).map_err(|e| format!("--{e}"))?;
+    let segmentation = take("diarization-segmentation", "TINYASR_DIARIZATION_SEGMENTATION", "");
+    let embedding = take("diarization-embedding", "TINYASR_DIARIZATION_EMBEDDING", "");
+    let diarization = diarization::Config {
+        segmentation: (!segmentation.is_empty()).then(|| segmentation.into()),
+        embedding: (!embedding.is_empty()).then(|| embedding.into()),
+        threshold: num("diarization-threshold", take("diarization-threshold", "TINYASR_DIARIZATION_THRESHOLD", "0.5"))?,
+        threads: num("diarization-threads", take("diarization-threads", "TINYASR_DIARIZATION_THREADS", "4"))?,
+        window_shift: num("diarization-window-shift", take("diarization-window-shift", "TINYASR_DIARIZATION_WINDOW_SHIFT", "0.1"))?,
+    };
+    diarization.validate()?;
     let cfg = Config {
         bind: take("bind", "TINYASR_BIND", "127.0.0.1"),
         port: num("port", take("port", "TINYASR_PORT", "8765"))?,
@@ -160,6 +177,7 @@ pub fn parse_config_from(args: &[String], env_lookup: impl Fn(&str) -> Option<St
         hotword_score: num("hotword-score", take("hotword-score", "TINYASR_HOTWORD_SCORE", "1.3"))?,
         max_hotwords,
         itn,
+        diarization,
         model_id: take("model-id", "TINYASR_MODEL_ID", DEFAULT_MODEL_ID),
         log: take("log", "TINYASR_LOG", "logs/server.log").into(),
         ffmpeg: take("ffmpeg", "TINYASR_FFMPEG", &default_ffmpeg()).into(),
@@ -260,6 +278,7 @@ pub struct App {
     pub seq: AtomicU64,
     /// Transcription requests inside the server (recognizing or waiting for the model).
     pub transcribing: AtomicUsize,
+    pub diarizer: Option<Mutex<diarization::Diarizer>>,
 }
 
 impl App {
@@ -478,6 +497,25 @@ mod tests {
         assert_eq!(pick_lang(Some("UK"), &langs, "ru"), "uk");
         assert_eq!(pick_lang(Some("english"), &langs, "ru"), "en");
         assert_eq!(pick_lang(Some("ru_RU"), &langs, "ru"), "ru");
+    }
+
+    #[test]
+    fn config_diarization_options() {
+        let env = |key: &str| match key {
+            "TINYASR_DIARIZATION_SEGMENTATION" => Some("seg.onnx".into()),
+            "TINYASR_DIARIZATION_EMBEDDING" => Some("emb.onnx".into()),
+            "TINYASR_DIARIZATION_THREADS" => Some("2".into()),
+            _ => None,
+        };
+        let cfg = parse_config_from(&["--diarization-threads=4".into(), "--diarization-window-shift=0.5".into()], env).unwrap();
+        assert_eq!(cfg.diarization.segmentation.as_deref(), Some(Path::new("seg.onnx")));
+        assert_eq!(cfg.diarization.threads, 4);
+        assert_eq!(cfg.diarization.window_shift, 0.5);
+        for flag in ["--diarization-threads=0", "--diarization-window-shift=0", "--diarization-threshold=NaN", "--diarization-threshold=2.1", "--diarization-segmentation=seg.onnx"] {
+            assert!(parse_config_from(&[flag.into()], |_| None).is_err());
+        }
+        assert_eq!(parse_config_from(&["--diarization-threshold=1.5".into()], |_| None).unwrap().diarization.threshold, 1.5);
+        assert!(diarization::Diarizer::load(&Default::default()).unwrap().is_none());
     }
 
     #[test]

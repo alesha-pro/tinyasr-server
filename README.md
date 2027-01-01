@@ -7,6 +7,7 @@ Fast local speech-to-text server with an OpenAI-compatible API (`POST /v1/audio/
 - **~100-200 MB RAM**, 0% CPU when idle
 - **Configurable hotwords**: default 2,000 terms per request via `prompt`, configurable up to 10,000 with `--max-hotwords`
 - **Live streaming**: `POST /v1/audio/stream` (chunked PCM -> NDJSON) and RFC 6455 WebSocket on `/v1/audio/stream`, plus a standalone `examples/stream.rs` CLI
+- **Optional speaker diarization for files**: local speaker labels, speaker-count hints, names supplied by the caller, and timestamped turns (`--features diarization`)
 - **Optional Russian number normalization**: `--itn ru` turns spoken numbers, dates, versions, and percentages into digits (`32 мегабайта`, `13-го`, `22-е`, `3.12`, `25%`), off by default
 - **Private**: binds to `127.0.0.1`, audio never leaves your machine, the log never contains text or audio
 - **One small binary**, no Python, no GPU, zero heavy async runtime
@@ -85,6 +86,44 @@ For real-time full-duplex streaming, connect via standard RFC 6455 WebSocket to 
 2. Receive `partial` / `commit` / `replace` events immediately as **text** JSON frames.
 3. Send a text frame `{"type":"finish"}` (or a WebSocket Close frame) to finalize and receive the final `done` frame.
 
+## Optional speaker diarization (uploaded files)
+
+Build with `cargo build --release --features diarization` (Rust 1.89+ with the locked optional dependencies). The default build keeps its existing pure-Rust dependency set; this feature adds the native [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) / ONNX Runtime backend. Its build script downloads platform-specific native libraries on the first build. No Python or GPU is needed.
+
+Download the two extra models:
+
+```sh
+curl -fL https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-segmentation-models/sherpa-onnx-pyannote-segmentation-3-0.tar.bz2 \
+  -o models/segmentation.tar.bz2
+tar -xjf models/segmentation.tar.bz2 -C models
+curl -fL https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet34.onnx \
+  -o models/wespeaker_en_voxceleb_resnet34.onnx
+
+./target/release/tinyasr-server \
+  --diarization-segmentation models/sherpa-onnx-pyannote-segmentation-3-0/model.onnx \
+  --diarization-embedding models/wespeaker_en_voxceleb_resnet34.onnx
+```
+
+Upload a recording:
+
+```sh
+curl --fail-with-body http://127.0.0.1:8765/v1/audio/transcriptions \
+  -F file=@debate.m4a \
+  -F language=ru \
+  -F response_format=diarized_json
+```
+
+The response includes `text`, `language`, `duration`, `speakers`, `segments` (timestamped turns), `words` (with speaker IDs), and `diarization` (the original speaker timeline, including overlaps). IDs such as `SPEAKER_01` are assigned in order of first appearance and apply only to this recording. An unassigned word has `speaker: null`.
+
+For readable text, use `-F diarize=true -F response_format=text`. If known, add `-F num_speakers=3`. To name the speakers, add `-F 'speaker_names=Alice,Bob,Carol'` in order of first appearance. Names rename the detected labels; they do not identify voices automatically or determine the speaker count. Without names the output uses `Speaker 1`, `Speaker 2`, etc.
+
+```text
+[00:00:03.200] Alice: Welcome to the discussion.
+[00:00:07.850] Bob: Thanks for having me.
+```
+
+Diarization runs locally on the whole file after transcription, retaining speaker identities across the recording. It adds CPU time and memory beyond the dictation benchmarks above. It is currently available for file uploads only. [Details, limitations, and validation](docs/diarization.md).
+
 ## Optional Russian ITN (`--itn ru`)
 
 By default (`--itn off`), the server returns the model's raw text unchanged. Enable `--itn ru` (or `TINYASR_ITN=ru`, or pass `itn=ru` per request) to convert spoken Russian numbers into digits with zero extra latency:
@@ -162,6 +201,10 @@ Fields of `POST /v1/audio/transcriptions`:
 | `prompt` | Optional hotwords, separated by commas, semicolons or new lines. Capped at `--max-hotwords` (default 2,000, up to 10,000). |
 | `language` | Optional: `ru`, `en`, `uk`. Empty or `auto` falls back to `--lang`. |
 | `response_format` | `json` (default), `text`, or `verbose_json` with word timestamps. |
+| `diarize` | Optional: `true` enables speaker attribution. Requires the optional build feature and both configured models. |
+| `response_format=diarized_json` | Enables diarization and returns speaker-labeled words, turns, and the speaker timeline. With `diarize=true`, `json` and `verbose_json` return the same enriched shape. |
+| `num_speakers` | Optional exact speaker-count hint (`1..=32`). Requires diarization. Omit for automatic counting. |
+| `speaker_names` | Optional comma- or newline-separated display names in order of first appearance (up to 32 names). Requires diarization. |
 | `itn` | Optional per-request override: `off` or `ru`. Defaults to `--itn`. |
 | `model` | Accepted and ignored: the server always uses the model it was started with. |
 
@@ -199,6 +242,11 @@ Every flag also reads an environment variable, shown by `tinyasr-server --help`.
 | `--log` | `logs/server.log` | Request log: timings only |
 | `--ffmpeg` | found on `PATH` | Converter for non-WAV uploads |
 | `--max-body-mb` | `100` | Largest upload |
+| `--diarization-segmentation` | unset | Optional 16 kHz speaker segmentation ONNX model; pair with `--diarization-embedding` |
+| `--diarization-embedding` | unset | Optional speaker embedding ONNX model |
+| `--diarization-threshold` | `0.5` | Automatic speaker clustering cosine-distance threshold (`0..=2`); larger values generally produce fewer speakers; calibrate for the model/audio |
+| `--diarization-threads` | `4` | ONNX CPU threads (`1..=64`), separate from TinyASR's `--threads` |
+| `--diarization-window-shift` | `0.1` | Segmentation window shift ratio (`0 < value <= 1`); larger values reduce work and window overlap, potentially reducing accuracy |
 
 The build uses `-C target-cpu=native` (see `.cargo/config.toml`). Delete that file if the binary has to run on a different CPU than the one that built it.
 

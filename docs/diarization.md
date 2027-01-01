@@ -47,6 +47,14 @@ Example response (abridged):
 
 Requests for diarization on an unconfigured server return a 503 error before audio decoding. Invalid options return 400. Ordinary transcription remains available on either build variant without configured diarization models.
 
+## Readable text output
+
+`diarize=true&response_format=text` is a display view of the same word attributions. Adjacent words from the same speaker stay in one display turn even when overlap status changes. A speaker change, a transition to or from an unknown assignment, or a pause longer than two seconds starts another turn. Display turns are separated by a blank line, and paragraphs within a long turn retain the same speaker heading. A display turn containing any overlap is marked `[contains overlap]`; this does not imply that its entire duration contains simultaneous voices.
+
+Long display turns get paragraph breaks at existing sentence endings once a paragraph reaches about 600 Unicode characters. Closing quotation marks and joined punctuation stay with the preceding sentence. Word text, punctuation and join flags are retained, with optional ITN applied as requested. The renderer does not invent punctuation, infer names, reassign uncertain words, or perform language-model editing.
+
+JSON remains the detailed view: its words, timestamps, labels, overlap/inference flags, and segment boundaries are unchanged by readable rendering. Paragraph boundaries and aggregated overlap annotations belong to the text presentation only. The existing bounded timestamp fallback remains the sole gap-assignment heuristic.
+
 ## Models and resource use
 
 The README uses the sherpa-onnx ONNX export of pyannote segmentation 3.0 and WeSpeaker's English VoxCeleb ResNet34 embedding model. Segmentation detects local voices, embeddings describe their acoustic characteristics, and clustering groups matching voices across the file. This is a different pipeline from pyannote Community-1; its accuracy should be evaluated independently on the target audio. The default clustering threshold is a starting point, not a universally calibrated setting. Long recordings can substantially overcount speakers with this configuration. Use a known count when available, or calibrate `--diarization-threshold` for the chosen embedding model and representative audio.
@@ -72,7 +80,7 @@ cargo test --no-default-features
 cargo test --features diarization
 ```
 
-Unit tests cover word attribution, speaker changes, true overlaps, ties, bounded timestamp gaps, names, response serialization, and option validation. The existing live integration tests use downloaded TinyASR models when present. They also verify ordinary transcription and errors for unavailable diarization. A private recording is not a suitable committed test fixture.
+Unit tests cover word attribution, speaker changes, true overlaps, ties, bounded timestamp gaps, names, response serialization, option validation, readable grouping, Unicode paragraphs, joined punctuation, and explicit ITN. Cached before/after rendering checks verify unchanged detailed JSON and preservation of the recognized word sequence. The existing live integration tests use downloaded TinyASR models when present. They also verify ordinary transcription and errors for unavailable diarization. A private recording is not a suitable committed test fixture.
 
 For model comparisons, first save `response_format=verbose_json` from an ordinary transcription, then reuse it against the **same original recording**:
 

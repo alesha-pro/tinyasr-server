@@ -392,6 +392,92 @@ fn turns(words: &[Word], labels: &[Attribution], mode: ItnMode) -> Vec<Turn> {
     turns
 }
 
+const READABLE_PARAGRAPH_CHARS: usize = 600;
+
+fn closes_sentence(text: &str) -> bool {
+    let text = text.trim_end().trim_end_matches(|c| {
+        matches!(
+            c,
+            '"' | '\'' | '»' | '”' | '’' | ')' | ']' | '}' | '」' | '』' | '】' | '》'
+        )
+    });
+    // A numeric list marker is not a sentence ending on its own.
+    if text
+        .strip_suffix('.')
+        .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
+    {
+        return false;
+    }
+    matches!(
+        text.chars().last(),
+        Some('.' | '!' | '?' | '…' | '。' | '！' | '？')
+    )
+}
+
+fn closing_fragment(word: &Word) -> bool {
+    word.join
+        && !word.text.is_empty()
+        && word.text.chars().all(|c| {
+            matches!(
+                c,
+                '.' | ','
+                    | ';'
+                    | ':'
+                    | '!'
+                    | '?'
+                    | '…'
+                    | '。'
+                    | '！'
+                    | '？'
+                    | '"'
+                    | '\''
+                    | '»'
+                    | '”'
+                    | '’'
+                    | ')'
+                    | ']'
+                    | '}'
+                    | '」'
+                    | '』'
+                    | '】'
+                    | '》'
+            )
+        })
+}
+
+/// Display paragraphs change whitespace only. Existing punctuation and join
+/// flags are retained; closing quotes stay with the sentence they belong to.
+fn readable_paragraphs(words: &[Word], mode: ItnMode) -> String {
+    let mut paragraphs = Vec::new();
+    let mut text = String::new();
+    let mut chars = 0;
+    let mut pending_break = false;
+    for word in words {
+        let closing = closing_fragment(word);
+        if pending_break && !closing {
+            paragraphs.push(itn::apply(&text, mode));
+            text.clear();
+            chars = 0;
+            pending_break = false;
+        }
+        if !word.join && !text.is_empty() {
+            text.push(' ');
+            chars += 1;
+        }
+        text.push_str(&word.text);
+        chars += word.text.chars().count();
+        pending_break = chars >= READABLE_PARAGRAPH_CHARS
+            && (closes_sentence(&word.text) || (pending_break && closing));
+    }
+    if !text.is_empty() {
+        paragraphs.push(itn::apply(&text, mode));
+    }
+    paragraphs.join("\n\n    ")
+}
+
+/// Text display groups across overlap-status changes, while JSON retains its
+/// detailed segments. Speaker changes, unknown assignments and long pauses
+/// still form boundaries. No words are reassigned or rewritten here.
 pub fn render_text(
     rec: &Recognized,
     intervals: &[Interval],
@@ -399,22 +485,37 @@ pub fn render_text(
     mode: ItnMode,
 ) -> String {
     let labels = assign(&rec.words, intervals);
-    turns(&rec.words, &labels, mode)
-        .iter()
-        .map(|t| {
-            let ms = (t.start.max(0.0) * 1000.0).round() as u64;
-            format!(
-                "[{:02}:{:02}:{:02}.{:03}] {}{}: {}\n",
-                ms / 3_600_000,
-                ms / 60_000 % 60,
-                ms / 1000 % 60,
-                ms % 1000,
-                speaker_name(t.speaker, options),
-                if t.overlap { " [overlap]" } else { "" },
-                t.text
-            )
-        })
-        .collect()
+    let mut output = String::new();
+    let mut first = 0;
+    while first < rec.words.len() {
+        let speaker = labels[first].speaker;
+        let mut last = first + 1;
+        let mut end = rec.words[first].end;
+        while last < rec.words.len()
+            && labels[last].speaker == speaker
+            && rec.words[last].start - end <= 2.0
+        {
+            end = end.max(rec.words[last].end);
+            last += 1;
+        }
+        let ms = (rec.words[first].start.max(0.0) * 1000.0).round() as u64;
+        let overlap = labels[first..last].iter().any(|a| a.overlap);
+        if !output.is_empty() {
+            output.push('\n');
+        }
+        output.push_str(&format!(
+            "[{:02}:{:02}:{:02}.{:03}] {}{}: {}\n",
+            ms / 3_600_000,
+            ms / 60_000 % 60,
+            ms / 1000 % 60,
+            ms % 1000,
+            speaker_name(speaker, options),
+            if overlap { " [contains overlap]" } else { "" },
+            readable_paragraphs(&rec.words[first..last], mode),
+        ));
+        first = last;
+    }
+    output
 }
 
 pub fn render_json(
@@ -558,7 +659,7 @@ mod tests {
         let options = Options::parse(Some("true"), "text", None, Some("Alice,Bob")).unwrap();
         assert_eq!(
             render_text(&rec, &timeline, &options, ItnMode::Off),
-            "[00:00:00.000] Alice: Hello there\n[00:00:01.000] Bob: yes\n[00:00:02.500] Unknown speaker: unknown\n"
+            "[00:00:00.000] Alice: Hello there\n\n[00:00:01.000] Bob: yes\n\n[00:00:02.500] Unknown speaker: unknown\n"
         );
         let json = render_json(&rec, 3.0, &timeline, &options, ItnMode::Off);
         assert!(json.contains("\"speaker\":null"));
@@ -715,5 +816,208 @@ mod tests {
         let a = assign(&[word("point", 6000.0, 6000.0)], &timeline);
         assert_eq!(a[0].speaker, Some(1));
         assert!(!a[0].inferred);
+    }
+
+    #[test]
+    fn readable_text_merges_overlap_fragments_but_json_retains_them() {
+        let rec = Recognized {
+            text: "Hello there again".into(),
+            lang: "en".into(),
+            ellipsis_closed: false,
+            words: vec![
+                word("Hello", 0.0, 0.4),
+                word("there", 0.5, 0.9),
+                word("again", 1.0, 1.4),
+            ],
+        };
+        let timeline = [
+            Interval {
+                start: 0.0,
+                end: 1.5,
+                speaker: 0,
+            },
+            Interval {
+                start: 0.6,
+                end: 0.8,
+                speaker: 1,
+            },
+        ];
+        let options = Options::parse(Some("true"), "text", None, Some("Alice,Bob")).unwrap();
+        let json = render_json(&rec, 1.5, &timeline, &options, ItnMode::Off);
+        assert_eq!(
+            render_text(&rec, &timeline, &options, ItnMode::Off),
+            "[00:00:00.000] Alice [contains overlap]: Hello there again\n"
+        );
+        let data: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(data["segments"].as_array().unwrap().len(), 3);
+        assert_eq!(
+            data["words"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["overlap"].as_bool().unwrap())
+                .collect::<Vec<_>>(),
+            [false, true, false]
+        );
+        assert_eq!(
+            data["words"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|w| w["word"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            ["Hello", "there", "again"]
+        );
+        assert_eq!(
+            render_json(&rec, 1.5, &timeline, &options, ItnMode::Off),
+            json
+        );
+    }
+
+    #[test]
+    fn readable_text_keeps_speaker_unknown_and_pause_boundaries() {
+        let rec = Recognized {
+            text: "one two unknown three four".into(),
+            lang: "en".into(),
+            ellipsis_closed: false,
+            words: vec![
+                word("one", 0.0, 0.2),
+                word("two", 0.4, 0.6),
+                word("unknown", 1.1, 1.2),
+                word("three", 4.0, 4.2),
+                word("four", 7.0, 7.2),
+            ],
+        };
+        let timeline = [
+            Interval {
+                start: 0.0,
+                end: 0.2,
+                speaker: 0,
+            },
+            Interval {
+                start: 0.4,
+                end: 0.6,
+                speaker: 1,
+            },
+            Interval {
+                start: 4.0,
+                end: 7.2,
+                speaker: 0,
+            },
+        ];
+        let options = Options::default();
+        assert_eq!(
+            render_text(&rec, &timeline, &options, ItnMode::Off),
+            "[00:00:00.000] Speaker 1: one\n\n[00:00:00.400] Speaker 2: two\n\n[00:00:01.100] Unknown speaker: unknown\n\n[00:00:04.000] Speaker 1: three\n\n[00:00:07.000] Speaker 1: four\n"
+        );
+    }
+
+    #[test]
+    fn readable_paragraphs_keep_joined_punctuation_and_closing_quotes() {
+        let words = [
+            word(&format!("{}.", "a".repeat(600)), 0.0, 0.4),
+            Word {
+                text: "»".into(),
+                start: 0.4,
+                end: 0.5,
+                join: true,
+            },
+            word("Next", 0.5, 0.8),
+            Word {
+                text: "!".into(),
+                start: 0.8,
+                end: 0.9,
+                join: true,
+            },
+        ];
+        let output = readable_paragraphs(&words, ItnMode::Off);
+        assert_eq!(output, format!("{}.»\n\n    Next!", "a".repeat(600)));
+        assert_eq!(
+            output.split_whitespace().collect::<Vec<_>>().join(" "),
+            crate::join_words(&words)
+        );
+        let words = [
+            word(&"a".repeat(600), 0.0, 0.1),
+            word("18.", 0.2, 0.3),
+            word("Item.", 0.4, 0.5),
+            word("Next.", 0.6, 0.7),
+        ];
+        assert_eq!(
+            readable_paragraphs(&words, ItnMode::Off),
+            format!("{} 18. Item.\n\n    Next.", "a".repeat(600))
+        );
+    }
+
+    #[test]
+    fn readable_paragraphs_count_characters_and_preserve_unspaced_text() {
+        let words = [
+            word(&format!("{}.", "я".repeat(300)), 0.0, 0.1),
+            word(&format!("{}.", "я".repeat(300)), 0.2, 0.3),
+            word("Далее.", 0.4, 0.5),
+        ];
+        let output = readable_paragraphs(&words, ItnMode::Off);
+        assert_eq!(
+            output,
+            format!("{}. {}.\n\n    Далее.", "я".repeat(300), "я".repeat(300))
+        );
+        let words: Vec<_> = ["你", "好", "。", "世", "界", "！"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, text)| Word {
+                text: text.into(),
+                start: i as f32,
+                end: i as f32 + 0.5,
+                join: true,
+            })
+            .collect();
+        assert_eq!(readable_paragraphs(&words, ItnMode::Off), "你好。世界！");
+        let words: Vec<_> = [
+            format!("{}。", "你".repeat(600)),
+            "」".into(),
+            "世界！".into(),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, text)| Word {
+            text,
+            start: i as f32,
+            end: i as f32 + 0.5,
+            join: true,
+        })
+        .collect();
+        assert_eq!(
+            readable_paragraphs(&words, ItnMode::Off),
+            format!("{}。」\n\n    世界！", "你".repeat(600))
+        );
+    }
+
+    #[test]
+    fn readable_text_preserves_numbers_unless_itn_is_requested() {
+        let rec = Recognized {
+            text: "двадцать пять.".into(),
+            lang: "ru".into(),
+            ellipsis_closed: false,
+            words: vec![word("двадцать", 0.0, 0.2), word("пять.", 0.3, 0.5)],
+        };
+        let timeline = [Interval {
+            start: 0.0,
+            end: 0.6,
+            speaker: 0,
+        }];
+        let options = Options::default();
+        assert_eq!(
+            render_text(&rec, &timeline, &options, ItnMode::Off),
+            "[00:00:00.000] Speaker 1: двадцать пять.\n"
+        );
+        assert_eq!(
+            render_text(&rec, &timeline, &options, ItnMode::Ru),
+            "[00:00:00.000] Speaker 1: 25.\n"
+        );
+        let rec = Recognized {
+            text: String::new(),
+            words: Vec::new(),
+            ..rec
+        };
+        assert!(render_text(&rec, &[], &options, ItnMode::Off).is_empty());
     }
 }

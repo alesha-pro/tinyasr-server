@@ -117,8 +117,11 @@ The response includes `text`, `language`, `duration`, `speakers`, `segments` (ti
 
 For readable text, use `-F diarize=true -F response_format=text`. If known, add `-F num_speakers=3`. To name the speakers, add `-F 'speaker_names=Alice,Bob,Carol'` in order of first appearance. Names rename the detected labels; they do not identify voices automatically or determine the speaker count. Without names the output uses `Speaker 1`, `Speaker 2`, etc.
 
+Readable text joins adjacent same-speaker fragments across overlap-status changes and marks a group `[contains overlap]` when any word overlaps. It keeps speaker changes, unknown assignments, and pauses longer than two seconds as boundaries, with a blank line between display turns. Long turns get paragraph breaks at existing sentence endings after about 600 characters, preserving the engine's word spacing and punctuation. The detailed JSON retains its original word labels, timestamps, overlap flags, and segment boundaries. This formatting performs no LLM rewriting or automatic name inference.
+
 ```text
 [00:00:03.200] Alice: Welcome to the discussion.
+
 [00:00:07.850] Bob: Thanks for having me.
 ```
 

@@ -11,11 +11,24 @@ readme = "README.md"
 [workspace]
 members = ["crates/tinyasr"]
 
+[features]
+default = []
+# Optional native ONNX backend. The default server stays pure Rust.
+diarization = ["dep:sherpa-onnx"]
+
 [dependencies]
 # TinyASR engine, vendored with patches/tinyasr-engine-v2.patch applied.
 tinyasr = { path = "crates/tinyasr" }
 tiny_http = "0.12"
 flate2 = "1"
+sherpa-onnx = { version = "=2.0.4", optional = true }
+
+[dev-dependencies]
+serde_json = "1"
+
+[[example]]
+name = "diarize_cached"
+required-features = ["diarization"]
 
 [profile.release]
 opt-level = 3

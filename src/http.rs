@@ -7,7 +7,7 @@ use std::time::Instant;
 use tiny_http::{Header, Method, Request, Response, StatusCode};
 use tinyasr::{Event, Options, Session, Word};
 
-use crate::{App, Ellipsis, ItnMode, audio, close_ellipsis, itn, join_words, parse_hotwords, pick_lang, transcribe, ws};
+use crate::{App, Ellipsis, ItnMode, audio, close_ellipsis, diarization, itn, join_words, parse_hotwords, pick_lang, transcribe, ws};
 
 const MAX_WS_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const DEFAULT_STREAM_CHUNK_MS: usize = 320;
@@ -322,6 +322,7 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
     }
 
     let field = |ps: &[Part], name: &str| ps.iter().find(|p| p.name == name).map(|p| String::from_utf8_lossy(p.data).trim().to_string());
+    let (mut diarize_raw, mut count_raw, mut names_raw) = (None, None, None);
     let (audio_bytes, language, prompt, format, itn_raw): (&[u8], Option<String>, String, String, Option<String>) = match boundary(&content_type) {
         Some(b) => {
             let ps = parts(&body, &b);
@@ -331,6 +332,9 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
             };
             let data: &[u8] = file.data;
             let itn_field = field(&ps, "itn").or_else(|| query_get(&query, "itn").map(str::to_string));
+            diarize_raw = field(&ps, "diarize");
+            count_raw = field(&ps, "num_speakers");
+            names_raw = field(&ps, "speaker_names");
             (
                 data,
                 field(&ps, "language"),
@@ -351,6 +355,19 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
     };
     if audio_bytes.is_empty() {
         return Reply::error(400, "the `file` part is empty");
+    }
+    let format = format.to_ascii_lowercase();
+    let options = match diarization::Options::parse(
+        diarize_raw.as_deref().or_else(|| query_get(&query, "diarize")),
+        &format,
+        count_raw.as_deref().or_else(|| query_get(&query, "num_speakers")),
+        names_raw.as_deref().or_else(|| query_get(&query, "speaker_names")),
+    ) {
+        Ok(o) => o,
+        Err(e) => return Reply::error(400, &e),
+    };
+    if options.enabled && app.diarizer.is_none() {
+        return Reply::error(503, "speaker diarization is not enabled; build with --features diarization and configure both diarization models");
     }
     let itn_mode = match resolve_itn(itn_raw.as_deref(), app.cfg.itn) {
         Ok(m) => m,
@@ -378,37 +395,55 @@ fn transcriptions(app: &App, request: &mut Request) -> Reply {
     };
     let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
     drop(models);
+    let t_diarize = Instant::now();
+    let intervals = if options.enabled {
+        let mut diarizer = app.diarizer.as_ref().unwrap().lock().unwrap_or_else(|e| e.into_inner());
+        match diarizer.process(&decoded.pcm, &options) {
+            Ok(s) => s,
+            Err(_) => return Reply::error(500, "speaker diarization failed"),
+        }
+    } else {
+        Vec::new()
+    };
+    let diarize_ms = t_diarize.elapsed().as_millis();
     drop(decoded.pcm);
 
-    let format = format.to_ascii_lowercase();
-    let (content_type, body, shown_format) = match format.as_str() {
-        "text" => ("text/plain; charset=utf-8", rec.text.clone(), "text"),
-        "verbose_json" => {
-            let words: Vec<String> = rec
-                .words
-                .iter()
-                .map(|w| format!("{{\"word\":{},\"start\":{:.2},\"end\":{:.2}}}", json_str(&w.text), w.start, w.end))
-                .collect();
-            (
-                "application/json",
-                format!(
-                    "{{\"task\":\"transcribe\",\"language\":{},\"duration\":{:.2},\"text\":{},\"words\":[{}]}}",
-                    json_str(&rec.lang),
-                    seconds,
-                    json_str(&rec.text),
-                    words.join(",")
-                ),
-                "verbose_json",
-            )
+    let (content_type, body, shown_format) = if options.enabled {
+        if format == "text" {
+            ("text/plain; charset=utf-8", diarization::render_text(&rec, &intervals, &options, itn_mode), "text")
+        } else {
+            ("application/json", diarization::render_json(&rec, seconds, &intervals, &options, itn_mode), "diarized_json")
         }
-        _ => ("application/json", format!("{{\"text\":{}}}", json_str(&rec.text)), "json"),
+    } else {
+        match format.as_str() {
+            "text" => ("text/plain; charset=utf-8", rec.text.clone(), "text"),
+            "verbose_json" => {
+                let words: Vec<String> = rec
+                    .words
+                    .iter()
+                    .map(|w| format!("{{\"word\":{},\"start\":{:.2},\"end\":{:.2}}}", json_str(&w.text), w.start, w.end))
+                    .collect();
+                (
+                    "application/json",
+                    format!(
+                        "{{\"task\":\"transcribe\",\"language\":{},\"duration\":{:.2},\"text\":{},\"words\":[{}]}}",
+                        json_str(&rec.lang),
+                        seconds,
+                        json_str(&rec.text),
+                        words.join(",")
+                    ),
+                    "verbose_json",
+                )
+            }
+            _ => ("application/json", format!("{{\"text\":{}}}", json_str(&rec.text)), "json"),
+        }
     };
     Reply {
         status: 200,
         content_type,
         body: body.into_bytes(),
         note: format!(
-            "audio_s={seconds:.2} decode_ms={decode_ms:.0} rtf={:.3} audio_ms={audio_ms} wait_ms={wait_ms} hotwords={} lang={} itn={} fmt={shown_format} src={} chars={} ellipsis_closed={} req_ms={}",
+            "audio_s={seconds:.2} decode_ms={decode_ms:.0} diarize_ms={diarize_ms} rtf={:.3} audio_ms={audio_ms} wait_ms={wait_ms} hotwords={} lang={} itn={} fmt={shown_format} src={} chars={} ellipsis_closed={} req_ms={}",
             if seconds > 0.0 { decode_ms / 1000.0 / seconds } else { 0.0 },
             hotwords.len(),
             rec.lang,

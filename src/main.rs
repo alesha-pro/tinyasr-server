@@ -38,6 +38,8 @@ fn main() {
     if !langs.iter().any(|l| l.eq_ignore_ascii_case(&cfg.lang)) {
         fail(&mut logger, format!("--lang {}: the model has only {}", cfg.lang, langs.join(", ")));
     }
+    let diarizer = tinyasr_server::diarization::Diarizer::load(&cfg.diarization)
+        .unwrap_or_else(|e| fail(&mut logger, e)).map(Mutex::new);
 
     let addr = format!("{}:{}", cfg.bind, cfg.port);
     let server = tiny_http::Server::http(&addr).unwrap_or_else(|e| fail(&mut logger, format!("cannot listen on {addr}: {e}")));
@@ -65,6 +67,7 @@ fn main() {
         started_unix: SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()),
         seq: AtomicU64::new(1),
         transcribing: AtomicUsize::new(0),
+        diarizer,
     });
     // One thread per request: /health and /v1/models answer at once while a recording is being recognized.
     let connections = Arc::new(AtomicUsize::new(0));

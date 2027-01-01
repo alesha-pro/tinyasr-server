@@ -108,7 +108,8 @@ fn find_test_model_and_vad() -> Option<(PathBuf, PathBuf)> {
 
 fn http_exchange(addr: std::net::SocketAddr, raw_request: &[u8]) -> String {
     let mut tcp = TcpStream::connect(addr).unwrap();
-    tcp.set_read_timeout(Some(Duration::from_secs(15))).unwrap();
+    // Debug inference with real models can exceed 15 s on a busy CPU host.
+    tcp.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     tcp.write_all(raw_request).unwrap();
     tcp.flush().unwrap();
     let mut resp = String::new();
@@ -153,6 +154,7 @@ fn live_server_http_and_ws_streaming() {
             ffmpeg: PathBuf::from("ffmpeg"),
             max_body: 16 * 1024 * 1024,
             final_ellipsis: Ellipsis::Keep,
+            diarization: Default::default(),
         },
         models: Mutex::new(models),
         langs,
@@ -160,6 +162,7 @@ fn live_server_http_and_ws_streaming() {
         started_unix: SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs(),
         seq: AtomicU64::new(1),
         transcribing: AtomicUsize::new(0),
+        diarizer: None,
     });
 
     let srv = server.clone();
@@ -173,6 +176,36 @@ fn live_server_http_and_ws_streaming() {
     // 1. /health
     let health = http_exchange(addr, format!("GET /health HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n").as_bytes());
     assert!(health.starts_with("HTTP/1.1 200") && health.contains("\"status\":\"ok\""), "{health}");
+
+    // File API validates diarization before decoding, and keeps ordinary responses unchanged.
+    let file_request = |query: &str| {
+        http_exchange(addr, format!("POST /v1/audio/transcriptions?{query} HTTP/1.1\r\nHost: {addr}\r\nContent-Type: audio/wav\r\nContent-Length: 1\r\nConnection: close\r\n\r\nx").as_bytes())
+    };
+    let invalid = file_request("diarize=true&num_speakers=0");
+    assert!(invalid.starts_with("HTTP/1.1 400") && invalid.contains("num_speakers"), "{invalid}");
+    let unavailable = file_request("response_format=diarized_json");
+    assert!(unavailable.starts_with("HTTP/1.1 503") && unavailable.contains("not enabled"), "{unavailable}");
+
+    let mut wav = Vec::new();
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&(36_u32 + 3200).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16_u32.to_le_bytes());
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // PCM
+    wav.extend_from_slice(&1_u16.to_le_bytes()); // mono
+    wav.extend_from_slice(&16000_u32.to_le_bytes());
+    wav.extend_from_slice(&32000_u32.to_le_bytes());
+    wav.extend_from_slice(&2_u16.to_le_bytes());
+    wav.extend_from_slice(&16_u16.to_le_bytes());
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&3200_u32.to_le_bytes());
+    wav.resize(wav.len() + 3200, 0);
+    let mut ordinary = format!("POST /v1/audio/transcriptions HTTP/1.1\r\nHost: {addr}\r\nContent-Type: audio/wav\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", wav.len()).into_bytes();
+    ordinary.extend_from_slice(&wav);
+    let ordinary = http_exchange(addr, &ordinary);
+    assert!(ordinary.starts_with("HTTP/1.1 200"), "{ordinary}");
+    let body: serde_json::Value = serde_json::from_str(ordinary.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert!(body["text"].is_string() && body.as_object().unwrap().len() == 1, "{body}");
 
     // 2. POST /v1/audio/stream (chunked Transfer-Encoding, 3 x 320ms silence s16le chunks, with hotwords & itn=ru)
     let chunk = vec![0u8; 10_240];
